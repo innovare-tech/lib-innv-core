@@ -112,15 +112,17 @@ abstract class RestConnect<T extends RestContext> extends GetConnect {
   /// de **0 bytes** — erros tipo "Arquivo vazio" no servidor após
   /// um refresh token bem-sucedido.
   ///
-  /// **Mitigação**: bufferizamos o body drenado num cache, keyed
-  /// por `method|url`. Em chamadas subsequentes para a mesma key
-  /// dentro de 10s, se o body atual ficou **menor** que o cacheado
-  /// (sinal claro de que o file content foi perdido — boundaries
-  /// ainda estão lá mas o file não), restauramos do cache.
+  /// **Mitigação**: guardamos os bytes de cada envio multipart, pela
+  /// `boundary` dele. Ela é sorteada por `FormData`, então a mesma
+  /// `boundary` de novo é o mesmo envio sendo repetido, e só aí os
+  /// bytes guardados valem no lugar dos drenados.
   ///
-  /// TTL de 1min para evitar leak de buffers grandes. Cobre
-  /// refresh-token (~1s) com folga e nunca persiste sessões.
-  final Map<String, _ReplayableBody> _bodyReplayCache = {};
+  /// Não identificar por endereço: dois envios seguidos para a mesma
+  /// URL são pedidos diferentes, e o segundo sairia com o corpo do
+  /// primeiro. JSON não entra aqui, porque o reenvio o serializa de novo.
+  ///
+  /// TTL de 1min para evitar leak de buffers grandes.
+  final Map<String, Uint8List> _bodyReplayCache = {};
 
   RestOptions get defaultOptions =>
       RestOptions(
@@ -135,39 +137,29 @@ abstract class RestConnect<T extends RestContext> extends GetConnect {
         restOptions.timeout.orElse(const Duration(seconds: 30));
 
     // Logging + bufferização do body multipart pra replay-on-401
-    // (ver doc do campo `_bodyReplayCache` acima). Heurística de
-    // tamanho-menor evita falsos positivos em requests JSON
-    // pequenos consecutivos pra mesma URL — drenar funciona normal
-    // para JSON; apenas `MultipartFile` tem o bug do stream cached.
+    // (ver doc do campo `_bodyReplayCache` acima).
     httpClient.addRequestModifier<dynamic>((request) async {
       if (kDebugMode) _logger.i('--> ${request.method} ${request.url}');
 
-      final cacheKey = '${request.method}|${request.url}';
-      final drained = await request.bodyBytes.toBytes();
-      final cached = _bodyReplayCache[cacheKey];
+      final upload = request.headers['content-type'];
+      if (upload == null || !upload.startsWith('multipart/form-data')) {
+        return request;
+      }
 
-      Uint8List bytes;
-      final isLikelyDrainedRetry = cached != null &&
-          drained.length < cached.bytes.length &&
-          DateTime.now().difference(cached.cachedAt) <
-              const Duration(seconds: 10);
-
-      if (isLikelyDrainedRetry) {
-        _logger.w(
-          '[REPLAY] body multipart drenado detectado em retry para '
-          '$cacheKey — restaurando ${cached.bytes.length}B do cache '
-          '(atual era ${drained.length}B).',
+      var bytes = Uint8List.fromList(await request.bodyBytes.toBytes());
+      final sent = _bodyReplayCache[upload];
+      if (sent == null) {
+        _bodyReplayCache[upload] = bytes;
+        Timer(
+          const Duration(minutes: 1),
+          () => _bodyReplayCache.remove(upload),
         );
-        bytes = cached.bytes;
-      } else {
-        bytes = Uint8List.fromList(drained);
-        if (bytes.isNotEmpty) {
-          _bodyReplayCache[cacheKey] = _ReplayableBody(bytes);
-          Timer(
-            const Duration(minutes: 1),
-            () => _bodyReplayCache.remove(cacheKey),
-          );
-        }
+      } else if (bytes.length < sent.length) {
+        _logger.w(
+          '[REPLAY] body multipart drenado no reenvio para ${request.url}: '
+          'restaurando ${sent.length}B (atual era ${bytes.length}B).',
+        );
+        bytes = sent;
       }
 
       return request.copyWith(
@@ -589,12 +581,4 @@ abstract class RestConnect<T extends RestContext> extends GetConnect {
     // Fallback final
     throw RestError(response, response.statusText ?? 'Erro na requisição (${response.statusCode})');
   }
-}
-
-/// Entrada do cache de body multipart para replay-on-401.
-/// Ver doc de `RestConnect._bodyReplayCache`.
-class _ReplayableBody {
-  final Uint8List bytes;
-  final DateTime cachedAt;
-  _ReplayableBody(this.bytes) : cachedAt = DateTime.now();
 }
