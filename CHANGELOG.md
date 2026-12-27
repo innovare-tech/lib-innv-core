@@ -1,3 +1,8 @@
+## 2.0.4 (2026-12-27)
+
+### Fixed
+- `RestConnect` trocava o corpo de um envio pelo do anterior quando os dois iam para o mesmo endereço em até 10 segundos e o segundo era menor. Salvar, apagar um trecho e salvar de novo gravava o texto velho; dois arquivos seguidos subiam o primeiro duas vezes. A proteção do reenvio depois do 401 agora vale só para `multipart/form-data` e reconhece o envio pela `boundary` dele, não pelo endereço.
+
 ## 2.0.3 (2026-04-29)
 
 ### Added
